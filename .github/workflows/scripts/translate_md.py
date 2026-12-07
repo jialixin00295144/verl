@@ -35,7 +35,7 @@ translations and only call the API for changed blocks.
 
 Each source document is split into blocks at blank-line boundaries (fenced
 code blocks stay intact even when they contain blank lines). Blocks containing
-Chinese are translated via the DeepSeek API; pure-ASCII/structural blocks
+Chinese are translated via the LLM API; pure-ASCII/structural blocks
 (code, markup, separators) pass through untouched. Blocks are re-assembled in
 the original order, preserving the exact document structure.
 
@@ -63,6 +63,7 @@ import re
 import subprocess
 import sys
 import time
+import unicodedata
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
@@ -108,6 +109,12 @@ DEFAULT_MODEL = "glm-5.2"
 # Translation skill document
 # ---------------------------------------------------------------------------
 SKILL_DOC_PATH = Path(".agent/skills/translate-ascend/skill.md")
+
+# Bump this whenever the translation/rendering ENGINE changes in a way that
+# should invalidate cached output (e.g. the RST simple-table re-layout), so the
+# next incremental run reprocesses every document. The value is stamped into
+# each .po cache as X-Engine-Version and compared on incremental runs.
+ENGINE_VERSION = "1"
 
 _skill_doc_cache: Optional[str] = None
 
@@ -248,6 +255,16 @@ def _get_po_skill_version(po_path: Path) -> str:
     return m.group(1) if m else ""
 
 
+def _get_po_engine_version(po_path: Path) -> str:
+    """Read the X-Engine-Version header field recorded in a .po cache file."""
+    try:
+        raw = po_path.read_text(encoding="utf-8")
+    except OSError:
+        return ""
+    m = re.search(r"X-Engine-Version:\s*([0-9A-Za-z.+-]+)", raw)
+    return m.group(1) if m else ""
+
+
 def _po_cache_path(src: Path) -> Path:
     """Translation-memory .po path that mirrors a source document."""
     return PO_DIR / src.relative_to(ZH_DIR).with_suffix(".po")
@@ -269,14 +286,15 @@ def find_source_files() -> list[Path]:
     return result
 
 
-def _source_needs_update(src: Path, cache_po: Path, skill_version: str) -> bool:
-    """True when the source content or the skill version changed since the
-    cached .po was written."""
+def _source_needs_update(src: Path, cache_po: Path, skill_version: str, engine_version: str) -> bool:
+    """True when the source content, the skill version, or the engine version
+    changed since the cached .po was written."""
     if not cache_po.exists():
         return True
     cur_commit = _get_source_commit(src)
     po_commit = _get_po_source_commit(cache_po)
     po_skill = _get_po_skill_version(cache_po)
+    po_engine = _get_po_engine_version(cache_po)
     if (
         cur_commit
         and po_commit
@@ -284,16 +302,19 @@ def _source_needs_update(src: Path, cache_po: Path, skill_version: str) -> bool:
         and skill_version
         and po_skill
         and skill_version == po_skill
+        and engine_version
+        and po_engine
+        and engine_version == po_engine
     ):
         return False
     return True
 
 
-def find_changed_source_files(skill_version: str) -> list[Path]:
+def find_changed_source_files(skill_version: str, engine_version: str) -> list[Path]:
     """Find source documents that need (re)translation vs their .po cache."""
     changed = []
     for src in find_source_files():
-        if _source_needs_update(src, _po_cache_path(src), skill_version):
+        if _source_needs_update(src, _po_cache_path(src), skill_version, engine_version):
             changed.append(src)
     return changed
 
@@ -418,7 +439,7 @@ def _append_po_field(lines: list[str], field: str, value: str) -> None:
 
 
 def write_po_file(
-    filepath: Path, entries: dict, changed: bool = True, source_commit: str = "", skill_version: str = ""
+    filepath: Path, entries: dict, changed: bool = True, source_commit: str = "", skill_version: str = "", engine_version: str = ""
 ) -> None:
     """Write entries dict to a .po translation-memory file.
 
@@ -436,7 +457,9 @@ def write_po_file(
     source's current blob id to decide whether to re-translate. ``skill_version``
     records the skill-document version in effect when the translations were
     written; when the skill changes, affected files are re-processed so
-    terminology edits propagate.
+    terminology edits propagate. ``engine_version`` records the translation
+    engine version; when the engine changes, all files are re-processed (so
+    e.g. a rendering fix propagates to every generated document).
     """
     filepath.parent.mkdir(parents=True, exist_ok=True)
 
@@ -458,8 +481,10 @@ def write_po_file(
         lines.append(f'"X-Source-Commit: {source_commit}\\n"\n')
     if skill_version:
         lines.append(f'"X-Skill-Version: {skill_version}\\n"\n')
+    if engine_version:
+        lines.append(f'"X-Engine-Version: {engine_version}\\n"\n')
     lines.append(
-        '"Last-Translator: Auto Translation (DeepSeek)\\n"\n'
+        '"Last-Translator: Auto Translation (LLM)\\n"\n'
         '"Language-Team: English\\n"\n'
         '"Language: en\\n"\n'
         '"MIME-Version: 1.0\\n"\n'
@@ -493,15 +518,240 @@ def _contains_cjk(s: str) -> bool:
     return bool(_CJK_RE.search(s))
 
 
+def _is_rst_table_separator(line: str) -> bool:
+    """True if the line is an RST simple-table separator (e.g. '===  ===  ===').
+
+    Distinguishes table separators (multiple groups of the same character
+    separated by spaces) from section-title underlines (a single unbroken
+    run of one character with no internal spaces).  A section underline
+    like ``====`` has no internal space and is NOT a table separator.
+    """
+    stripped = line.strip()
+    if not stripped or " " not in stripped:
+        return False
+    chars = set(stripped.replace(" ", ""))
+    if len(chars) != 1:
+        return False
+    return chars.pop() in "=~-^\"#+*"
+
+
+_TABLE_BORDER_RE = re.compile(r"^=+(?: +=+)+$")
+
+# East Asian wide characters occupy two columns. docutils pads them before
+# parsing simple tables, so cell positions and widths MUST be computed in
+# display-columns (CJK = 2), not in raw character counts.
+_WIDE_EAW = {"W", "F"}
+
+
+def _column_width(text: str) -> int:
+    """Display width of ``text`` (East Asian wide/full-width chars count as 2)."""
+    return sum(2 if unicodedata.east_asian_width(c) in _WIDE_EAW else 1 for c in text)
+
+
+def _expand_wide(text: str) -> str:
+    """Return ``text`` with a pad char after every wide char so that
+    ``len(_expand_wide(text)) == _column_width(text)``.
+
+    Mirrors docutils' internal padding for simple-table parsing, which lets us
+    slice cells at column boundaries expressed in display columns.
+    """
+    return "".join(c + "\x00" if unicodedata.east_asian_width(c) in _WIDE_EAW else c for c in text)
+
+
+def _parse_rst_simple_table(lines: list[str]) -> dict:
+    """Parse an RST simple table region into column boundaries and rows.
+
+    ``lines`` must be the full table region: top border line, one row per
+    line, and a bottom border line matching the top border. Column boundaries
+    are taken from the top border (runs of ``=`` separated by single spaces).
+    """
+    top = lines[0]
+    cols: list[tuple] = []
+    pos = 0
+    n = len(top)
+    while pos < n:
+        while pos < n and top[pos] == " ":
+            pos += 1
+        if pos >= n:
+            break
+        start = pos
+        while pos < n and top[pos] == "=":
+            pos += 1
+        cols.append((start, pos))
+    # Keep the inner structure: an internal border line (e.g. the header
+    # separator) is preserved as a ("sep", None) marker so the rebuild can
+    # re-emit it and the first row stays a real table header.
+    items: list[tuple] = []
+    for ln in lines[1:-1]:
+        if _TABLE_BORDER_RE.match(ln.strip()):
+            items.append(("sep", None))
+        else:
+            items.append(("row", _table_cells(ln, cols)))
+    return {"columns": cols, "items": items}
+
+
+def _table_cells(row: str, cols: list[tuple]) -> list[str]:
+    """Split one table row into cells using column boundaries from the border.
+
+    Splitting is positional and performed on the display-width-expanded row
+    (wide chars count as two columns, exactly like docutils), never on spaces,
+    so cells that contain spaces (for example ``CANN 版本``) or wide chars are
+    preserved as single cells. The last column extends to the end of the line;
+    the character before each following column is the border gap and is
+    excluded.
+    """
+    exp = _expand_wide(row)
+    cells = []
+    ncols = len(cols)
+    for i, (s, _e) in enumerate(cols):
+        if i == ncols - 1:
+            seg = exp[s:]
+        else:
+            nxt_s = cols[i + 1][0]
+            seg = exp[s:nxt_s - 1]
+        cells.append(seg.replace("\x00", "").strip())
+    return cells
+
+
+def _rebuild_rst_simple_table(items: list[tuple], trailing_nl: str = "\n") -> str:
+    """Re-render an RST simple table with column widths fitted to its cells.
+
+    Each column is as wide as its longest cell (in display columns, so wide
+    East Asian text counts as two) plus 2 characters. The translated (English)
+    text therefore never overflows into the column margin and docutils never
+    reports a malformed table. ``items`` preserves the source structure (rows
+    and internal border separators), so the header stays the first row.
+    """
+    if not items:
+        return ""
+    ncols = 0
+    for kind, cells in items:
+        if kind == "row":
+            ncols = max(ncols, len(cells))
+    widths = [0] * ncols
+    for kind, cells in items:
+        if kind == "row":
+            for c in range(ncols):
+                widths[c] = max(widths[c], _column_width(cells[c]))
+    widths = [w + 2 for w in widths]
+    border = " ".join("=" * w for w in widths)
+    out = [border]
+    for kind, cells in items:
+        if kind == "sep":
+            out.append(border)
+        else:
+            out.append(" ".join(cells[c] + " " * (widths[c] - _column_width(cells[c])) for c in range(ncols)))
+    out.append(border)
+    return "\n".join(out) + trailing_nl
+
+
+_CELL_KEY_PREFIX = "\x01TBL\n"
+
+
+def _cell_cache_key(cell: str) -> str:
+    """Namespaced .po key for a single table cell.
+
+    The prefix guarantees the key never collides with a normal paragraph
+    block's msgid (document text never contains the control character).
+    """
+    return _CELL_KEY_PREFIX + cell
+
+
+_DIRECTIVE_RE = re.compile(r"^\.\.\s+[A-Za-z][\w-]*\s*::")
+
+
+def _source_directive_indents(src_text: str) -> list:
+    """Per content-directive, the indentation of its first body line (or None).
+
+    Only directives whose body is non-empty and indented in the source are
+    considered, so the fix never attaches a following top-level paragraph to a
+    directive that has no content.
+    """
+    lines = src_text.split("\n")
+    indents: list = []
+    n = len(lines)
+    i = 0
+    while i < n:
+        line = lines[i]
+        if _DIRECTIVE_RE.match(line) and not line.startswith(".. _"):
+            j = i + 1
+            while j < n and lines[j].strip() == "":
+                j += 1
+            if j < n and lines[j][:1] in (" ", "\t"):
+                ws = lines[j][: len(lines[j]) - len(lines[j].lstrip(" \t"))]
+                indents.append(ws or "   ")
+            else:
+                indents.append(None)
+        i += 1
+    return indents
+
+
+def _restore_directive_blocks(text: str, src_text: str) -> str:
+    """Re-indent translated directive bodies that lost their indentation.
+
+    The LLM sometimes collapses the lines of a directive body (for example
+    ``.. note::``), so ``_restore_leading_ws`` bails out and the body ends up
+    at column 0, which makes docutils report "Content block expected for the
+    ... directive; none found". This pass re-indents those column-0 lines to
+    match the source body's indentation. Directives are matched in order.
+    """
+    indents = _source_directive_indents(src_text)
+    if not indents:
+        return text
+    lines = text.split("\n")
+    out: list[str] = []
+    n = len(lines)
+    i = 0
+    k = 0
+    while i < n:
+        line = lines[i]
+        is_directive = bool(_DIRECTIVE_RE.match(line)) and not line.startswith(".. _")
+        if not is_directive:
+            out.append(line)
+            i += 1
+            continue
+        out.append(line)
+        want = indents[k] if k < len(indents) else None
+        k += 1
+        if not want:
+            i += 1
+            continue
+        j = i + 1
+        while j < n and lines[j].strip() == "":
+            out.append(lines[j])
+            j += 1
+        seen_indented = False
+        while j < n:
+            cl = lines[j]
+            if cl.strip() == "":
+                out.append(cl)
+                j += 1
+                continue
+            if cl[:1] in (" ", "\t"):
+                seen_indented = True
+                out.append(cl)
+                j += 1
+                continue
+            if seen_indented:
+                break
+            out.append(want + cl)
+            j += 1
+        i = j
+    return "\n".join(out)
+
+
 def split_source_into_blocks(content: str) -> list[tuple]:
-    """Split source content into (text, is_translatable) pieces.
+    """Split source content into (text, kind, table_info) pieces.
 
     Pieces are separated at blank-line boundaries so paragraphs, list items,
     tables, and code blocks stay intact. Blank-line separators are preserved
-    verbatim as separate (non-translatable) pieces. Fenced code blocks
+    verbatim as separate ``"struct"`` pieces. Fenced code blocks
     (``` ... ```) are kept as a single piece even when they contain blank
-    lines. A piece is translatable when it contains CJK characters;
-    pure-ASCII / structural pieces pass through untouched.
+    lines. A whole RST simple table (top border, rows, bottom border) is
+    grouped into one ``"table"`` piece so the translation step can recompute
+    its column widths; a lone separator line stays a ``"struct"`` piece as
+    before. A piece is ``"text"`` when it contains CJK characters; pure-ASCII
+    / structural pieces pass through untouched.
 
     Re-joining the pieces in order reproduces the original content exactly.
     """
@@ -522,17 +772,20 @@ def split_source_into_blocks(content: str) -> list[tuple]:
         nonlocal buffer, buf_cjk
         text = "".join(buffer)
         if text:
-            pieces.append((text, buf_cjk))
+            kind = "text" if buf_cjk else "struct"
+            pieces.append((text, kind, None))
         buffer = []
         buf_cjk = False
 
     def emit_sep():
         nonlocal sep
         if sep:
-            pieces.append((sep, False))
+            pieces.append((sep, "struct", None))
             sep = ""
 
-    for idx, line in enumerate(lines):
+    idx = 0
+    while idx < n_lines:
+        line = lines[idx]
         is_last = idx == n_lines - 1
         line_ending = "\n" if (not is_last or ends_with_nl) else ""
         stripped = line.strip()
@@ -547,20 +800,56 @@ def split_source_into_blocks(content: str) -> list[tuple]:
             buffer.append(line + line_ending)
             if _contains_cjk(line):
                 buf_cjk = True
+            idx += 1
             continue
         if in_fence and is_fence_delim:
             in_fence = False
             buffer.append(line + line_ending)
+            idx += 1
             continue
         if not in_fence and stripped == "":
             emit_block()
             sep += "\n"
+            idx += 1
+            continue
+        if not in_fence and _is_rst_table_separator(stripped):
+            if stripped.startswith("=") and not line[:1] in (" ", "\t"):
+                # Group the whole RST simple table into one piece so column
+                # widths can be recomputed after translation. A table spans
+                # the contiguous non-blank block starting at this border and
+                # must end with a border line matching the top border (the
+                # block may contain internal border lines, e.g. the header
+                # separator).
+                block_end = idx
+                k = idx + 1
+                while k < n_lines and lines[k].strip() != "":
+                    block_end = k
+                    k += 1
+                if block_end >= idx + 2 and lines[block_end].strip() == stripped:
+                    emit_block()
+                    emit_sep()
+                    parts = []
+                    for t_i in range(idx, block_end + 1):
+                        t_line = lines[t_i]
+                        t_end = "\n" if (t_i != n_lines - 1 or ends_with_nl) else ""
+                        parts.append(t_line + t_end)
+                    table_text = "".join(parts)
+                    table_lines = lines[idx:block_end + 1]
+                    pieces.append((table_text, "table", _parse_rst_simple_table(table_lines)))
+                    idx = block_end + 1
+                    continue
+            # Lone separator (not part of a table): keep old behavior.
+            emit_block()
+            emit_sep()
+            pieces.append((line + line_ending, "struct", None))
+            idx += 1
             continue
         if not in_fence and sep:
             emit_sep()
         buffer.append(line + line_ending)
         if _contains_cjk(line):
             buf_cjk = True
+        idx += 1
 
     emit_block()
     emit_sep()
@@ -570,7 +859,7 @@ def split_source_into_blocks(content: str) -> list[tuple]:
 def _restore_enumeration_prefix(msgid: str, msgstr: str) -> str:
     """Ensure the translated text keeps the 'N. ' enumeration prefix of its msgid.
 
-    The DeepSeek model sometimes drops the list-number prefix when translating
+    The LLM sometimes drops the list-number prefix when translating
     Chinese headings, e.g.
 
         msgid  "1. 安装与环境配置"
@@ -870,6 +1159,7 @@ class DocTranslator:
             )
             text = response.choices[0].message.content
             if not text:
+                print(f"  Empty LLM response for '{context}' (model returned no content)", flush=True)
                 return None
             text = text.strip()
             if trailing_nl and not text.endswith("\n"):
@@ -905,12 +1195,15 @@ class DocTranslator:
         source_commit = _get_source_commit(src)
         cached_commit = _get_po_source_commit(cache_po)
         cached_skill = _get_po_skill_version(cache_po)
+        cached_engine = _get_po_engine_version(cache_po)
         source_changed = not (
             source_commit
             and cached_commit
             and source_commit == cached_commit
             and cached_skill
             and cached_skill == self._skill_version
+            and cached_engine
+            and cached_engine == ENGINE_VERSION
         )
 
         content = src.read_text(encoding="utf-8")
@@ -924,12 +1217,49 @@ class DocTranslator:
         failed = 0
         pending: list[int] = []
 
-        # First pass: fill structural blocks and cache hits, collect the blocks
-        # that still need API translation.
-        for idx, (text, translatable) in enumerate(pieces):
-            if not translatable:
+        # Resolved table item lists per table block: {piece_idx: items}.
+        table_items: dict[int, list] = {}
+        # Cell items still needing API translation: (piece_idx, item_idx, cell_idx, cell).
+        pending_cells: list[tuple] = []
+
+        # First pass: fill structural pieces and cache hits, collect the
+        # blocks/cells that still need API translation.
+        for idx, (text, kind, table_info) in enumerate(pieces):
+            if kind == "struct":
                 en_parts[idx] = text
                 continue
+            if kind == "table":
+                items = table_info["items"]
+                if not any(
+                    _contains_cjk(cell)
+                    for item_kind, cells in items
+                    if item_kind == "row"
+                    for cell in cells
+                ):
+                    # Pure-ASCII table: pass through untouched so tables that
+                    # need no translation are never reformatted.
+                    en_parts[idx] = text
+                    continue
+                table_items[idx] = [
+                    ("row", list(cells)) if item_kind == "row" else ("sep", None)
+                    for item_kind, cells in items
+                ]
+                for i, (item_kind, cells) in enumerate(items):
+                    if item_kind != "row":
+                        continue
+                    for c, cell in enumerate(cells):
+                        if not _contains_cjk(cell):
+                            continue
+                        key = _cell_cache_key(cell)
+                        cached = po_entries.get(key)
+                        if cached and cached.get("msgstr"):
+                            table_items[idx][i][1][c] = cached["msgstr"]
+                            new_entries[key] = {"msgid": key, "msgstr": cached["msgstr"], "translated": True}
+                            reused += 1
+                        else:
+                            pending_cells.append((idx, i, c, cell))
+                continue
+            # Regular translatable block.
             cached = po_entries.get(text)
             if cached and cached.get("msgstr"):
                 restored = _restore_leading_ws(text, cached["msgstr"])
@@ -939,8 +1269,8 @@ class DocTranslator:
                 continue
             pending.append(idx)
 
-        # Translate the pending blocks concurrently (bounded by _concurrency)
-        # and collect results in document order via the original block index.
+        # Translate the pending blocks/cells concurrently (bounded by
+        # _concurrency) and collect results in document order.
         sem = asyncio.Semaphore(self._concurrency)
 
         async def translate_one(idx: int) -> tuple:
@@ -965,10 +1295,36 @@ class DocTranslator:
                 translation = _restore_leading_ws(text, translation)
                 return idx, translation, "OK", ""
 
+        async def translate_cell(item: tuple) -> tuple:
+            table_idx, r, c, cell = item
+            async with sem:
+                translation = None
+                for attempt in range(self._block_retries + 1):
+                    try:
+                        translation = await self._translate_single(cell, name)
+                    except AuthenticationError:
+                        return table_idx, r, c, cell, None, "AUTH", ""
+                    if translation is not None:
+                        break
+                    if attempt < self._block_retries:
+                        await asyncio.sleep(1.0 * (attempt + 1))
+                if translation is None:
+                    return table_idx, r, c, cell, None, None, cell
+                # A cell must stay on a single line to keep the table valid.
+                translation = re.sub(r"\s+", " ", translation).strip()
+                translation = apply_glossary_rules(translation, self._glossary_rules)
+                return table_idx, r, c, cell, translation, "OK", ""
+
         auth_failed = False
         failed_previews: list[str] = []
-        results = await asyncio.gather(*(translate_one(idx) for idx in pending))
-        for idx, translation, status, failed_text in results:
+        results = await asyncio.gather(
+            *(translate_one(idx) for idx in pending),
+            *(translate_cell(item) for item in pending_cells),
+        )
+        block_results = results[: len(pending)]
+        cell_results = results[len(pending):]
+
+        for idx, translation, status, failed_text in block_results:
             text = pieces[idx][0]
             if status == "AUTH":
                 auth_failed = True
@@ -982,6 +1338,19 @@ class DocTranslator:
                 en_parts[idx] = translation
                 translated_new += 1
 
+        for table_idx, r, c, cell, translation, status, failed_text in cell_results:
+            key = _cell_cache_key(cell)
+            if status == "AUTH":
+                auth_failed = True
+            elif status is None:
+                failed += 1
+                failed_previews.append(failed_text)
+                new_entries[key] = {"msgid": key, "msgstr": "", "translated": False}
+            else:
+                table_items[table_idx][r][1][c] = translation
+                new_entries[key] = {"msgid": key, "msgstr": translation, "translated": True}
+                translated_new += 1
+
         if auth_failed:
             # Invalid API key / authentication failure: fail the document
             # closed (no output, no cache, nothing to commit).
@@ -993,17 +1362,25 @@ class DocTranslator:
             # the workflow never commits a document containing untranslated
             # Chinese (and never reuses fake translations in later runs).
             preview = " | ".join(repr(t[:100]) for t in failed_previews[:3])
-            print(f"  FAIL: {name}: {failed} block(s) failed to translate - output NOT written", flush=True)
+            print(f"  FAIL: {name}: {failed} block(s)/cell(s) failed to translate - output NOT written", flush=True)
             print(f"        failed block preview: {preview}", flush=True)
             return False
+
+        # Rebuild every table from its resolved items so the translated
+        # (English) text fits its column widths.
+        for idx, items in table_items.items():
+            trailing_nl = "\n" if pieces[idx][0].endswith("\n") else ""
+            en_parts[idx] = _rebuild_rst_simple_table(items, trailing_nl)
 
         en_doc = "".join(p for p in en_parts if p is not None)
         # RST post-processing so sphinx/docutils do not emit errors:
         # - section-title underlines are often shorter than the translated title;
-        # - stray Markdown ``` fences are invalid in RST and must be removed.
+        # - stray Markdown ``` fences are invalid in RST and must be removed;
+        # - directive bodies that lost their indentation are re-indented.
         en_doc = _fix_rst_underlines(en_doc)
         if src.suffix == ".rst":
             en_doc = _strip_rst_fences(en_doc)
+            en_doc = _restore_directive_blocks(en_doc, content)
 
         # Nothing changed and the rendered English doc already exists: skip.
         if not source_changed and translated_new == 0 and dst.exists() and dst.read_text(encoding="utf-8") == en_doc:
@@ -1014,7 +1391,8 @@ class DocTranslator:
         dst.write_text(en_doc, encoding="utf-8")
 
         # Refresh the .po cache when the source changed (new X-Source-Commit /
-        # X-Skill-Version stamps) or when new translations were added.
+        # X-Skill-Version / X-Engine-Version stamps) or when new translations
+        # were added.
         if source_changed or translated_new > 0 or not cache_po.exists():
             write_po_file(
                 cache_po,
@@ -1022,6 +1400,7 @@ class DocTranslator:
                 changed=(translated_new > 0),
                 source_commit=source_commit,
                 skill_version=self._skill_version,
+                engine_version=ENGINE_VERSION,
             )
 
         print(f"  {name}: {reused} reused, {translated_new} new -> {rel}", flush=True)
@@ -1176,7 +1555,7 @@ async def async_main():
     elif args.first_time:
         src_list = find_source_files()
     elif args.all:
-        src_list = find_changed_source_files(_extract_skill_version(skill_doc))
+        src_list = find_changed_source_files(_extract_skill_version(skill_doc), ENGINE_VERSION)
     else:
         msg = "specify --first-time, --all, or --files"
         print(f"Error: {msg}", flush=True)
