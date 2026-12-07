@@ -111,10 +111,11 @@ DEFAULT_MODEL = "glm-5.2"
 SKILL_DOC_PATH = Path(".agent/skills/translate-ascend/skill.md")
 
 # Bump this whenever the translation/rendering ENGINE changes in a way that
-# should invalidate cached output (e.g. the RST simple-table re-layout), so the
-# next incremental run reprocesses every document. The value is stamped into
-# each .po cache as X-Engine-Version and compared on incremental runs.
-ENGINE_VERSION = "1"
+# should invalidate cached output (e.g. the RST simple-table re-layout, the
+# Markdown code-fence / pipe-table fixes), so the next incremental run
+# reprocesses every document. The value is stamped into each .po cache as
+# X-Engine-Version and compared on incremental runs.
+ENGINE_VERSION = "2"
 
 _skill_doc_cache: Optional[str] = None
 
@@ -174,7 +175,9 @@ SYSTEM_PROMPT = (
 BLOCK_TRANSLATION_PROMPT = """Translate the following Chinese text block into English.
 
 Rules:
-1. Return ONLY the translated text, no explanations, no markdown fences.
+1. Return ONLY the translated text, no explanations. Do NOT wrap the output in
+   extra Markdown code fences; HOWEVER, if the source block itself is a fenced
+   code block, keep its opening and closing fence lines exactly as they are.
 2. Preserve the EXACT original structure: markdown/RST heading markers
    (#, ==, --, ~~), list prefixes (-, 1., 4.1), table separators (|, ----),
    inline markup (`, **, *), links, and code fences. Do NOT renumber,
@@ -643,6 +646,66 @@ def _rebuild_rst_simple_table(items: list[tuple], trailing_nl: str = "\n") -> st
             out.append(" ".join(cells[c] + " " * (widths[c] - _column_width(cells[c])) for c in range(ncols)))
     out.append(border)
     return "\n".join(out) + trailing_nl
+
+
+def _restore_code_fences(msgid: str, msgstr: str) -> str:
+    """Re-attach Markdown code fences the LLM dropped when translating a fenced
+    code block.
+
+    The translation prompt forbids *extra* Markdown fences, which occasionally
+    makes the model strip the ``` delimiters that a fenced code block REQUIRES
+    in Markdown output. The fences are structural, so re-attach the source's
+    opening/closing fence lines (with their language tag) when the translation
+    lost them. No-op for blocks that are not fenced code blocks.
+    """
+    id_lines = msgid.split("\n")
+    open_fence = None
+    for ln in id_lines:
+        s = ln.strip()
+        if s == "":
+            continue
+        if s.startswith("```"):
+            open_fence = ln.rstrip()
+        break
+    if open_fence is None:
+        return msgstr
+    close_fence = None
+    for ln in reversed(id_lines):
+        if ln.strip().startswith("```"):
+            close_fence = ln.rstrip()
+            break
+    if close_fence is None:
+        return msgstr
+    stripped = msgstr.strip()
+    if stripped.startswith("```") and stripped.endswith("```"):
+        return msgstr
+    leading_nl = msgstr[: len(msgstr) - len(msgstr.lstrip("\n"))]
+    trailing_nl = "\n" if msgstr.endswith("\n") else ""
+    inner = msgstr.strip("\n")
+    return leading_nl + open_fence + "\n" + inner + "\n" + close_fence + trailing_nl
+
+
+def _is_md_sep(line: str) -> bool:
+    """True for a Markdown table separator row such as ``| --- | :---: |``."""
+    s = line.strip()
+    if not s.startswith("|") or "-" not in s:
+        return False
+    return s.replace("|", "").replace(" ", "").replace("-", "").replace(":", "").strip() == ""
+
+
+def _is_md_table_block(text: str) -> bool:
+    """True when ``text`` is (or contains) a Markdown pipe table."""
+    lines = [ln for ln in text.split("\n") if ln.strip()]
+    if len(lines) < 2:
+        return False
+    if sum(1 for ln in lines if ln.strip().startswith("|")) < 2:
+        return False
+    return any(_is_md_sep(ln) for ln in lines)
+
+
+def _count_md_rows(text: str) -> int:
+    """Number of Markdown table lines (header + separator + data rows)."""
+    return sum(1 for ln in text.split("\n") if ln.strip().startswith("|"))
 
 
 _CELL_KEY_PREFIX = "\x01TBL\n"
@@ -1174,6 +1237,40 @@ class DocTranslator:
             print(f"API error translating '{context}': {e}")
             return None
 
+    async def _translate_md_table_rowwise(self, text: str, name: str) -> Optional[str]:
+        """Translate a Markdown pipe-table block row by row so no row is lost.
+
+        The whole-block translation occasionally omits rows (especially for
+        large tables). This fallback translates each row that contains CJK
+        individually and leaves the separator / pure-ASCII rows untouched, so
+        the exact row count is preserved. Must be called while the concurrency
+        semaphore is already held (never re-acquires it).
+        """
+        lines = text.split("\n")
+        out: list[str] = []
+        for ln in lines:
+            if ln.strip() == "" or _is_md_sep(ln) or not _contains_cjk(ln):
+                out.append(ln)
+                continue
+            translation = None
+            for attempt in range(self._block_retries + 1):
+                try:
+                    translation = await self._translate_single(ln, name)
+                except AuthenticationError:
+                    raise
+                if translation is not None:
+                    break
+                if attempt < self._block_retries:
+                    await asyncio.sleep(1.0 * (attempt + 1))
+            if translation is None:
+                return None
+            translation = translation.rstrip("\n")
+            translation = apply_glossary_rules(translation, self._glossary_rules)
+            # Restore the source row's leading whitespace (rare for md tables).
+            ws = ln[: len(ln) - len(ln.lstrip(" \t"))]
+            out.append(ws + translation)
+        return "\n".join(out)
+
     async def translate_file(self, src: Path) -> bool:
         """Translate one source document and render the English md/rst output.
 
@@ -1263,6 +1360,15 @@ class DocTranslator:
             cached = po_entries.get(text)
             if cached and cached.get("msgstr"):
                 restored = _restore_leading_ws(text, cached["msgstr"])
+                if name.endswith(".md"):
+                    # Markdown repairs on cached content:
+                    # - re-attach code fences the LLM dropped (no re-translation);
+                    # - a pipe table whose cached translation lost rows is not
+                    #   trustworthy -> force re-translation (row-wise fallback).
+                    restored = _restore_code_fences(text, restored)
+                    if _is_md_table_block(text) and _count_md_rows(restored) != _count_md_rows(text):
+                        pending.append(idx)
+                        continue
                 new_entries[text] = {"msgid": text, "msgstr": restored, "translated": True}
                 en_parts[idx] = restored
                 reused += 1
@@ -1293,6 +1399,14 @@ class DocTranslator:
                 translation = _restore_enumeration_prefix(text, translation)
                 translation = apply_glossary_rules(translation, self._glossary_rules)
                 translation = _restore_leading_ws(text, translation)
+                if name.endswith(".md"):
+                    translation = _restore_code_fences(text, translation)
+                    if _is_md_table_block(text) and _count_md_rows(translation) != _count_md_rows(text):
+                        # Whole-block translation dropped table rows: fall back
+                        # to row-by-row translation so no row is lost.
+                        fallback = await self._translate_md_table_rowwise(text, name)
+                        if fallback is not None:
+                            translation = fallback
                 return idx, translation, "OK", ""
 
         async def translate_cell(item: tuple) -> tuple:
