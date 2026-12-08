@@ -115,7 +115,7 @@ SKILL_DOC_PATH = Path(".agent/skills/translate-ascend/skill.md")
 # Markdown code-fence / pipe-table fixes), so the next incremental run
 # reprocesses every document. The value is stamped into each .po cache as
 # X-Engine-Version and compared on incremental runs.
-ENGINE_VERSION = "2"
+ENGINE_VERSION = "5"
 
 _skill_doc_cache: Optional[str] = None
 
@@ -676,13 +676,28 @@ def _restore_code_fences(msgid: str, msgstr: str) -> str:
             break
     if close_fence is None:
         return msgstr
-    stripped = msgstr.strip()
-    if stripped.startswith("```") and stripped.endswith("```"):
-        return msgstr
-    leading_nl = msgstr[: len(msgstr) - len(msgstr.lstrip("\n"))]
-    trailing_nl = "\n" if msgstr.endswith("\n") else ""
-    inner = msgstr.strip("\n")
-    return leading_nl + open_fence + "\n" + inner + "\n" + close_fence + trailing_nl
+
+    # Normalize instead of blind-wrapping: strip any fence lines the
+    # translation already kept (opening and/or closing) and re-attach the
+    # source fences exactly once. A plain "wrap when the translation does not
+    # start and end with a fence" would double the opening/closing fence when
+    # the model dropped only ONE side.
+    lines = msgstr.split("\n")
+    i = 0
+    while i < len(lines) and lines[i].strip() == "":
+        i += 1
+    leading = lines[:i]
+    body = lines[i:]
+    while body and body[0].strip().startswith("```"):
+        body = body[1:]
+    j = len(body)
+    while j > 0 and body[j - 1].strip() == "":
+        j -= 1
+    trailing = body[j:]
+    body = body[:j]
+    while body and body[-1].strip().startswith("```"):
+        body = body[:-1]
+    return "\n".join(leading + [open_fence] + body + [close_fence] + trailing)
 
 
 def _is_md_sep(line: str) -> bool:
@@ -868,6 +883,11 @@ def split_source_into_blocks(content: str) -> list[tuple]:
         if in_fence and is_fence_delim:
             in_fence = False
             buffer.append(line + line_ending)
+            # A fenced block ends at its closing fence even when text follows
+            # on the next line without a blank line. End the piece here so the
+            # code block is not translated together with the following text and
+            # _restore_code_fences never appends a stray closing fence after it.
+            emit_block()
             idx += 1
             continue
         if not in_fence and stripped == "":
