@@ -5,14 +5,11 @@ msgid ""
 msgstr ""
 "Project-Id-Version: verl-docs\n"
 
-"POT-Creation-Date: 2026-12-07 16:49+0800\n"
-"PO-Revision-Date: 2026-12-07 16:49+0800\n"
-
 "X-Source-Commit: 7c42de910392f6bc1fc6266736a7127fe64bd8a1\n"
 
 "X-Skill-Version: 1.0.0\n"
 
-"X-Engine-Version: 1\n"
+"X-Engine-Version: 5\n"
 
 "Last-Translator: Auto Translation (LLM)\n"
 "Language-Team: English\n"
@@ -114,10 +111,12 @@ msgid ""
 "```\n"
 ""
 msgstr ""
+"```text\n"
 "data.gen_batch_size=${gen_prompt_bsz}\n"
 "algorithm.filter_groups.enable=${enable_filter_groups} # Dynamic sampling switch\n"
 "algorithm.filter_groups.metric=${filter_groups_metric} # Use accuracy as the filter criterion\n"
 "algorithm.filter_groups.max_num_gen_batches=${max_num_gen_batches} # Maximum number of generation batches, maximum number of times to repeatedly generate data\n"
+"```\n"
 ""
 
 msgid ""

@@ -5,14 +5,14 @@ msgid ""
 msgstr ""
 "Project-Id-Version: verl-docs\n"
 
-"POT-Creation-Date: 2026-12-07 16:34+0800\n"
-"PO-Revision-Date: 2026-12-07 16:34+0800\n"
+"POT-Creation-Date: 2026-12-09 11:17+0800\n"
+"PO-Revision-Date: 2026-12-09 11:17+0800\n"
 
 "X-Source-Commit: af97cfde3643e9dda9cb2f1160e92407ff07d7e4\n"
 
 "X-Skill-Version: 1.0.0\n"
 
-"X-Engine-Version: 1\n"
+"X-Engine-Version: 5\n"
 
 "Last-Translator: Auto Translation (LLM)\n"
 "Language-Team: English\n"
@@ -372,15 +372,6 @@ msgstr ""
 ""
 
 msgid ""
-"**（1）被搬运的矩阵使用nz作为format（最优）\n"
-"（2）被搬运的矩阵的尾轴512Byte对齐，且不为16KB的整数倍（近似最优）**\n"
-""
-msgstr ""
-"**(1) The moved matrix uses nz as the format (optimal)\n"
-"(2) The last axis of the moved matrix is 512-byte aligned and is not a multiple of 16 KB (near-optimal)**\n"
-""
-
-msgid ""
 "对于权重矩阵来说，推理阶段尤其是decode，我们通常满足（1），训练阶段我们通常满足（2）。**如果我们做不到（1），我们就要迎合（2）**。典型的手段有：\n"
 ""
 msgstr ""
@@ -445,4 +436,13 @@ msgid ""
 ""
 msgstr ""
 "In summary, you can identify whether an operator has a load balancing issue based on the shape information and operator category. This allows you to predict the splitting strategy selection and the batch strategy for maximum throughput.\n"
+""
+
+msgid ""
+"**（1）被搬运的矩阵使用nz作为format（最优）\n"
+"（2）被搬运的矩阵的尾轴512Byte对齐，且不为16KB的整数倍（近似最优）**\n"
+""
+msgstr ""
+"**(1) The matrix being moved uses nz as the format (optimal)\n"
+"(2) The tail axis of the matrix being moved is 512-byte aligned and is not an integer multiple of 16 KB (near-optimal)**\n"
 ""
