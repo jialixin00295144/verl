@@ -5,6 +5,9 @@ msgid ""
 msgstr ""
 "Project-Id-Version: verl-docs\n"
 
+"POT-Creation-Date: 2026-12-14 13:03+0800\n"
+"PO-Revision-Date: 2026-12-14 13:03+0800\n"
+
 "X-Source-Commit: 7c42de910392f6bc1fc6266736a7127fe64bd8a1\n"
 
 "X-Skill-Version: 1.0.0\n"
@@ -183,7 +186,7 @@ msgid ""
 "当前支持 Atlas A3训练系列产品。完成本次最佳实践需要 1 台 head + 1 台 worker 共 2 台 Atlas A3 训练系列产品（单机验证时相应设 NNODES=1）。关键软件版本可以参考：[昇腾快速上手说明](https://github.com/verl-project/verl/blob/main/docs/ascend_tutorial/zh/get_start/quick_start.rst)\n"
 ""
 msgstr ""
-"Currently, Atlas A3 training products are supported. This best practice requires 1 head node and 1 worker node, totaling 2 Atlas A3 training products (for single-node verification, set NNODES=1 accordingly). For key software versions, refer to [Ascend Quick Start Guide](https://github.com/verl-project/verl/blob/main/docs/ascend_tutorial/zh/get_start/quick_start.rst).\n"
+"Currently, Atlas A3 training products are supported. This best practice requires 1 head node and 1 worker node, totaling 2 Atlas A3 training products (for single-node verification, set NNODES=1 accordingly). For key software versions, refer to [Ascend Quick Start Guide](https://github.com/verl-project/verl/blob/main/docs/ascend_tutorial/en/get_start/quick_start.rst).\n"
 ""
 
 msgid ""

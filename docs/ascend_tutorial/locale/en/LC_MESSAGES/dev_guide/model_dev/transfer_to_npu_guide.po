@@ -5,6 +5,9 @@ msgid ""
 msgstr ""
 "Project-Id-Version: verl-docs\n"
 
+"POT-Creation-Date: 2026-12-14 13:03+0800\n"
+"PO-Revision-Date: 2026-12-14 13:03+0800\n"
+
 "X-Source-Commit: da0f04c7bfbad2041fe201c5161b06f0f7a1e689\n"
 
 "X-Skill-Version: 1.0.0\n"
@@ -149,7 +152,7 @@ msgid ""
 "当前 NPU 已通过 `is_npu_available` 接口完成设备自动检测，并自动应用对应的 NPU 设备适配补丁。目前只需通过配置 model_engine=fsdp/megatron，即可一键切换训练后端至 FSDP、Megatron，系统会自动加载对应后端的 NPU 适配逻辑，无需额外修改代码。verl中昇腾对Megatron做了适配与优化，具体特性配置参考[verl-MindSpeed特性文档](https://gitcode.com/Ascend/MindSpeed/blob/master/docs/zh/user-guide/verl.md)设置。\n"
 ""
 msgstr ""
-"Currently, the NPU has completed automatic device detection through the `is_npu_available` interface and automatically applies the corresponding NPU device adaptation patches. You only need to configure model_engine=fsdp/megatron to switch the training backend to FSDP or Megatron. The system automatically loads the NPU adaptation logic for the corresponding backend, requiring no additional code modifications. verl provides adaptation and optimization for Megatron on Ascend. For specific feature configuration, refer to the [verl-MindSpeed feature documentation](https://gitcode.com/Ascend/MindSpeed/blob/master/docs/zh/user-guide/verl.md).\n"
+"Currently, the NPU has completed automatic device detection through the `is_npu_available` interface and automatically applies the corresponding NPU device adaptation patches. You only need to configure model_engine=fsdp/megatron to switch the training backend to FSDP or Megatron. The system automatically loads the NPU adaptation logic for the corresponding backend, requiring no additional code modifications. verl provides adaptation and optimization for Megatron on Ascend. For specific feature configuration, refer to the [verl-MindSpeed feature documentation](https://gitcode.com/Ascend/MindSpeed/blob/master/docs/en/user-guide/verl.md).\n"
 ""
 
 msgid ""
@@ -620,7 +623,7 @@ msgid ""
 "大模型RL训练的Update阶段具有序列长度差异大、显存消耗高等特点。除了基础的算子融合，还需结合序列并行与显存-计算权衡策略来打破瓶颈。常见训练性能优化特性可参考 [MindSpeed-verl文档](https://gitcode.com/Ascend/MindSpeed/blob/master/docs/zh/user-guide/verl.md) 完成启用，核心优化手段包括：\n"
 ""
 msgstr ""
-"The update phase of large language model (LLM) reinforcement learning training has characteristics such as large sequence length variance and high device memory consumption. In addition to basic operator fusion, you also need to combine sequence parallelism and device memory-computation trade-off strategies to break through the bottleneck. For common training performance optimization features, refer to the [MindSpeed-verl documentation](https://gitcode.com/Ascend/MindSpeed/blob/master/docs/zh/user-guide/verl.md) to enable them. The core optimization methods include:\n"
+"The update phase of large language model (LLM) reinforcement learning training has characteristics such as large sequence length variance and high device memory consumption. In addition to basic operator fusion, you also need to combine sequence parallelism and device memory-computation trade-off strategies to break through the bottleneck. For common training performance optimization features, refer to the [MindSpeed-verl documentation](https://gitcode.com/Ascend/MindSpeed/blob/master/docs/en/user-guide/verl.md) to enable them. The core optimization methods include:\n"
 ""
 
 msgid ""

@@ -5,8 +5,8 @@ msgid ""
 msgstr ""
 "Project-Id-Version: verl-docs\n"
 
-"POT-Creation-Date: 2026-12-14 10:59+0800\n"
-"PO-Revision-Date: 2026-12-14 10:59+0800\n"
+"POT-Creation-Date: 2026-12-14 13:03+0800\n"
+"PO-Revision-Date: 2026-12-14 13:03+0800\n"
 
 "X-Source-Commit: e6957d9121a0b61f6174ba9ca1d18e55ff3a99fb\n"
 
@@ -558,7 +558,7 @@ msgid ""
 msgstr ""
 "1. **Differences between FSDP1 and FSDP2**\n"
 "   - `use_orig_params` only applies to FSDP1; `forward_prefetch` takes effect under both FSDP1 and FSDP2 (FSDP2 is implemented through `set_modules_to_forward_prefetch`, requiring PyTorch ≥ 2.5)\n"
-"   - FSDP2 is the default recommended version. For API support, refer to [Ascend PyTorch Version Description](https://www.hiascend.com/document/detail/zh/Pytorch/730/apiref/PyTorchNativeapi/docs/zh/native_apis/pytorch_2-7-1/torch-distributed-fsdp.md)\n"
+"   - FSDP2 is the default recommended version. For API support, refer to [Ascend PyTorch Version Description](https://www.hiascend.com/document/detail/en/Pytorch/730/apiref/PyTorchNativeapi/docs/en/native_apis/pytorch_2-7-1/torch-distributed-fsdp.md)\n"
 ""
 
 msgid ""
