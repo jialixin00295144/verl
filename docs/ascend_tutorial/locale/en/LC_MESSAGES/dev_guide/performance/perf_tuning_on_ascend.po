@@ -5,10 +5,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: verl-docs\n"
 
-"POT-Creation-Date: 2026-12-14 13:03+0800\n"
-"PO-Revision-Date: 2026-12-14 13:03+0800\n"
-
-"X-Source-Commit: c48399ad1d922406a5ad31fbd36b02a00791cdd0\n"
+"X-Source-Commit: b8dccd5f5fd5820bba8283f8c3f82f07696d0dc8\n"
 
 "X-Skill-Version: 1.0.0\n"
 
