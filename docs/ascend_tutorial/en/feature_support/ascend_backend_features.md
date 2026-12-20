@@ -130,7 +130,6 @@ The underlying replacement mechanism of MindSpeed uses the Monkey Patch techniqu
 
 In verl, `from mindspeed.megatron_adaptor import repatch` triggers the patch. The call stack is as follows:
 
-~~~text
 from mindspeed.megatron_adaptor import repatch
 ├── Execute the megatron_adaptor.py module import
 ├── Import the features_manager module
@@ -138,7 +137,6 @@ from mindspeed.megatron_adaptor import repatch
 ├── The @AutoExecuteFunction decorator is triggered
 ├── patch_features() is automatically executed
 └── Perform the `apply_features_pre_patches` and `apply_features_patches` operations
-~~~
 
 The `Patch` class is the core of the entire patch system and implements dynamic replacement of functions and classes.
 
