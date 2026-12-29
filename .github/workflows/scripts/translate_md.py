@@ -115,7 +115,7 @@ SKILL_DOC_PATH = Path(".agent/skills/translate-ascend/skill.md")
 # Markdown code-fence / pipe-table fixes), so the next incremental run
 # reprocesses every document. The value is stamped into each .po cache as
 # X-Engine-Version and compared on incremental runs.
-ENGINE_VERSION = "5"
+ENGINE_VERSION = "6"
 
 _skill_doc_cache: Optional[str] = None
 
@@ -737,6 +737,30 @@ def _cell_cache_key(cell: str) -> str:
 
 _DIRECTIVE_RE = re.compile(r"^\.\.\s+[A-Za-z][\w-]*\s*::")
 
+# Directives whose body is a single contiguous literal/structured block. RST
+# terminates such a body at the first column-0 line, so a column-0 line that
+# follows it can never be a re-wrapped trailing paragraph of that body.
+_LITERAL_DIRECTIVES = frozenset(
+    {
+        "code",
+        "code-block",
+        "sourcecode",
+        "literalblock",
+        "literal-block",
+        "math",
+        "parsed-literal",
+        "raw",
+        "csv-table",
+        "list-table",
+        "table",
+        "include",
+        "image",
+        "figure",
+        "contents",
+        "toctree",
+    }
+)
+
 
 def _source_directive_indents(src_text: str) -> list:
     """Per content-directive, the indentation of its first body line (or None).
@@ -764,6 +788,97 @@ def _source_directive_indents(src_text: str) -> list:
     return indents
 
 
+def _scan_rst_directives(text: str) -> list:
+    """Return ``(name, indent, body_indent)`` per content directive in order.
+
+    ``indent`` is the directive line's leading whitespace; ``body_indent`` is
+    the leading whitespace of its first non-blank body line, or ``None`` when
+    the directive has no indented body. ``.. _anchor:`` targets are skipped
+    (they are link targets, not directives).
+    """
+    lines = text.split("\n")
+    out: list = []
+    n = len(lines)
+    i = 0
+    while i < n:
+        line = lines[i]
+        if not line.startswith(".. _"):  # regex also excludes these; double safety
+            m = re.match(r"^(\s*)\.\.\s+([A-Za-z][\w-]*)\s*::", line)
+            if m:
+                j = i + 1
+                while j < n and lines[j].strip() == "":
+                    j += 1
+                body_indent = None
+                if j < n and lines[j][:1] in (" ", "\t"):
+                    body_indent = lines[j][: len(lines[j]) - len(lines[j].lstrip(" \t"))]
+                out.append((m.group(2), m.group(1), body_indent))
+        i += 1
+    return out
+
+
+def _realign_rst_directive_indents(en_doc: str, src_content: str) -> str:
+    """Un-nest translated directives the LLM pushed deeper than in the source.
+
+    The LLM sometimes merges a top-level directive (for example ``.. code::
+    bash``) into the body of the preceding ``.. note::``, so the directive
+    line ends up indented and its body sits at or below that same
+    indentation. docutils then reports "Content block expected for the ...
+    directive; none found" and drops the directive.
+
+    This pass pairs source and translated directives by name in order and,
+    when the translated directive sits at a deeper indentation than the source
+    one (the failure signature), moves it back to the source indentation and
+    re-aligns its indented body lines to the source body's indentation.
+    Directives that are legitimately nested at the same depth are left alone.
+    """
+    src_dirs = _scan_rst_directives(src_content)
+    if not src_dirs:
+        return en_doc
+    lines = en_doc.split("\n")
+    n = len(lines)
+    en_locs: list = []  # (line_index, name, directive_indent, first_body_indent_or_None)
+    i = 0
+    while i < n:
+        line = lines[i]
+        if not line.startswith(".. _"):  # regex also excludes these; double safety
+            m = re.match(r"^(\s*)\.\.\s+([A-Za-z][\w-]*)\s*::", line)
+            if m:
+                j = i + 1
+                while j < n and lines[j].strip() == "":
+                    j += 1
+                body_first = None
+                if j < n and lines[j][:1] in (" ", "\t"):
+                    body_first = lines[j][: len(lines[j]) - len(lines[j].lstrip(" \t"))]
+                en_locs.append((i, m.group(2), m.group(1), body_first))
+        i += 1
+    for (name, src_indent, src_body), (loc, en_name, en_indent, en_body) in zip(
+        src_dirs, en_locs, strict=False
+    ):
+        if name != en_name:
+            continue
+        if len(en_indent) <= len(src_indent):
+            continue
+        lines[loc] = src_indent + lines[loc].lstrip(" \t")
+        if not src_body or en_body is None:
+            continue
+        base = len(en_body)
+        j = loc + 1
+        while j < n:
+            cl = lines[j]
+            if cl.strip() == "":
+                j += 1
+                continue
+            if cl[:1] not in (" ", "\t"):
+                break
+            ws = cl[: len(cl) - len(cl.lstrip(" \t"))]
+            if len(ws) < base:
+                break
+            indent = " " * (len(src_body) + len(ws) - base)
+            lines[j] = indent + cl[len(ws):]
+            j += 1
+    return "\n".join(lines)
+
+
 def _restore_directive_blocks(text: str, src_text: str) -> str:
     """Re-indent translated directive bodies that lost their indentation.
 
@@ -772,6 +887,12 @@ def _restore_directive_blocks(text: str, src_text: str) -> str:
     at column 0, which makes docutils report "Content block expected for the
     ... directive; none found". This pass re-indents those column-0 lines to
     match the source body's indentation. Directives are matched in order.
+
+    A column-0 line is only treated as still part of the directive when the
+    next non-blank line is indented at least as far as the directive's body
+    (the LLM re-wrapped a trailing paragraph and dropped its indentation); a
+    column-0 line followed by a shallower or top-level line, or by a sibling
+    directive, ends the directive's body.
     """
     indents = _source_directive_indents(src_text)
     if not indents:
@@ -794,6 +915,8 @@ def _restore_directive_blocks(text: str, src_text: str) -> str:
         if not want:
             i += 1
             continue
+        dir_name = re.match(r"^\.\.\s+([A-Za-z][\w-]*)", line).group(1)
+        is_literal = dir_name in _LITERAL_DIRECTIVES
         j = i + 1
         while j < n and lines[j].strip() == "":
             out.append(lines[j])
@@ -810,7 +933,29 @@ def _restore_directive_blocks(text: str, src_text: str) -> str:
                 out.append(cl)
                 j += 1
                 continue
+            # A column-0 directive line ends the body (a sibling directive).
+            if _DIRECTIVE_RE.match(cl) and not cl.startswith(".. _"):
+                break
             if seen_indented:
+                # A column-0 line after indented content is still part of this
+                # directive when the next non-blank line is indented at least
+                # as far as the directive's own body (the LLM re-wrapped a
+                # trailing paragraph and dropped its indentation); otherwise it
+                # is a new top-level block (e.g. a definition-list term whose
+                # definition is shallower than the directive body). Literal
+                # directives (code, table, ...) end at the first column-0 line
+                # and never re-attach trailing text.
+                if is_literal:
+                    break
+                nxt = j + 1
+                while nxt < n and lines[nxt].strip() == "":
+                    nxt += 1
+                if nxt < n and lines[nxt][:1] in (" ", "\t") and len(
+                    lines[nxt][: len(lines[nxt]) - len(lines[nxt].lstrip(" \t"))]
+                ) >= len(want):
+                    out.append(want + cl)
+                    j += 1
+                    continue
                 break
             out.append(want + cl)
             j += 1
@@ -1510,10 +1655,12 @@ class DocTranslator:
         # RST post-processing so sphinx/docutils do not emit errors:
         # - section-title underlines are often shorter than the translated title;
         # - stray Markdown ``` fences are invalid in RST and must be removed;
+        # - directives the LLM pushed deeper than in the source are un-nested;
         # - directive bodies that lost their indentation are re-indented.
         en_doc = _fix_rst_underlines(en_doc)
         if src.suffix == ".rst":
             en_doc = _strip_rst_fences(en_doc)
+            en_doc = _realign_rst_directive_indents(en_doc, content)
             en_doc = _restore_directive_blocks(en_doc, content)
 
         # Nothing changed and the rendered English doc already exists: skip.
